@@ -43,16 +43,46 @@ Khớp hoàn toàn. Kiểm thêm bằng `statistics.quantiles(t, n=100, method="
 
 ## Phần B: Resilience dưới chaos
 
-**B1.** Bảng trước/sau theo từng hook:
+**B1.** Bảng trước/sau theo từng hook. Mỗi dòng cộng dồn thay đổi lên dòng trên và được chạy bằng `python lab.py chaos --out results/steps/<bước>`; ô là `success_rate / ttft_ms.p95 (ms) / amplification`.
 
-| Thay đổi | errors: success / p95 / amp | outage: success / p95 / amp | ratelimit: success / p95 / amp |
+| Thay đổi (thư mục kết quả) | errors | outage | ratelimit |
 |---|---|---|---|
-| starter (`results/before/chaos.json`) | _(điền)_ | _(điền)_ | _(điền)_ |
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| starter (`results/before/chaos.json`) | 0,7681 / 157 / 1,0 | 0,0 / – / 1,0 | 0,8519 / 172 / 1,0 |
+| + `is_retryable` = {429, 502, 503, 504}, `max_attempts` = 3, retry tức thời (`steps/b1-retry-no-backoff`) | 0,9855 / 156 / 1,275 | 0,0 / – / **3,0** | 0,8519 / 203 / 1,296 |
+| + `backoff_delay`: full jitter base 50 ms, cap 250 ms, chờ `retry-after` khi có (`steps/b2-backoff-jitter`) | 1,0 / 235 / 1,29 | 0,0 / – / 3,0 | 0,9136 / **2156** / 1,321 |
+| + `CircuitBreaker` 5 lỗi liên tiếp, mở 2 s (`steps/b3-breaker`) | 1,0 / 250 / 1,29 | 0,0 / – / **0,304** | 0,9136 / 2156 / 1,296 |
+| + `fallback_model` = `fallback-small` (`steps/b4-fallback`) | 1,0 / 235 / 1,29 | **1,0** / 234 / 1,304 | 0,9259 / 2172 / 1,444 |
+| + bỏ 429 khỏi `is_retryable` (`steps/b5-no-retry-429`) | 1,0 / 250 / 1,29 | 1,0 / 204 / 1,304 | 0,8519 / 172 / 1,074 |
+| **Bản nộp** (`results/chaos.json`) | **1,0 / 250 / 1,29** | **1,0 / 234 / 1,304** | **0,8519 / 157 / 1,074** |
 
-**B2.** Status được retry và lý do: _(điền)_
+Đọc bảng theo cơ chế:
 
-**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: _(điền)_
+- **Retry tức thời** cứu `errors` (0,7681 → 0,9855, vì 3 lần cùng gặp 503 ngẫu nhiên chỉ 0,2³ = 0,8%), nhưng ở `outage` nó là retry storm thuần tuý: `amplification` = 3,0, tức provider đang chết nhận gấp ba tải mà success vẫn 0.
+- **Backoff + full jitter** đưa `errors` lên 1,0 vì lần retry rơi vào thời điểm khác, đổi lại p95 TTFT tăng 157 → 235 ms (vẫn rất xa 800 ms nhờ cap 250 ms). Nó không giảm được khuếch đại ở `outage`: backoff chỉ giãn retry theo thời gian, không giảm số retry.
+- **Circuit breaker** là thứ cắt tải: sau 5 lỗi liên tiếp `allow()` trả False, request không chạm `main-large` nữa, `amplification` ở `outage` 3,0 → 0,304. Nhưng một mình breaker chỉ biến lỗi chậm thành lỗi nhanh (`breaker_open`).
+- **Fallback** biến lỗi nhanh đó thành thành công: `outage` 0,0 → 1,0, `fallback_share` = 1,0. Trong `results/chaos-outage.requests.jsonl` có 62 request `attempts = 1` (đi thẳng sang `fallback-small` khi breaker mở) và 7 request `attempts = 4` (3 lần ở `main-large` + 1 lần fallback): 2 request đầu tiên trước khi breaker mở, còn lại là các probe half-open mỗi 2 s. Đó là toàn bộ 0,304 lần gọi thừa mỗi request.
+- `errors` có `fallback_share` = 0 và mọi request đều phục vụ bởi `main-large`: với 20% lỗi ngẫu nhiên hiếm khi có 5 lỗi liên tiếp nên breaker không mở oan; phân bố `attempts` là 54 × 1, 10 × 2, 5 × 3 lần.
+
+Ngưỡng CP2: `errors.success_rate` = 1,0 ≥ 0,97, `outage.success_rate` = 1,0 ≥ 0,95, `amplification` 1,29 và 1,304 ≤ 1,6.
+
+**B2.** Status được retry và lý do.
+
+Tôi retry **502, 503, 504**: đó là lỗi tạm thời phía server (stream đứt, quá tải hoặc model sập, hết thời gian). Gửi lại đúng request đó vài trăm ms sau có xác suất thành công độc lập với lần trước, như dòng `errors` cho thấy. Request chat chỉ đọc, không có tác dụng phụ ngoài chi phí token, nên retry an toàn về idempotency.
+
+Tôi không retry các 4xx khác vì chúng là lỗi xác định: cùng input thì cùng kết quả. 400 (body sai, `unknown model`) hay 401/403 (key sai, hết quyền) retry 3 lần thì cả 3 lần đều hỏng. Hại: (1) nhân tải provider đúng ×3 mà không cứu được request nào (giống dòng `b1` ở `outage`: amplification 3,0, success 0); (2) kéo dài TTFT/thời gian chờ của chính request đó thêm backoff trước khi trả cùng một lỗi; (3) với 401, đập liên tục bằng key sai có thể làm provider coi là tấn công và khoá key, kéo theo cả tenant hợp lệ; (4) breaker đếm các lỗi đó là "model hỏng" rồi mở oan, đẩy mọi tenant sang fallback dù model vẫn khoẻ. 429 là trường hợp riêng, xem B3.
+
+**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`.
+
+Ở kịch bản này ITPM bị cắt còn 15 000 token/phút/key. Mỗi request có 72 input token (`gen_ai.usage.input_tokens` trong `results/chaos-ratelimit.spans.jsonl`), nên key chỉ chịu được ~250 token/s ÷ 72 ≈ 3,5 req/s trong khi `shop` gửi 8 req/s. `retry-after` provider trả luôn ≥ 1 s (`max(1, round(wait))`).
+
+| Lựa chọn | success | good_rate | p95 TTFT | amplification |
+|---|---:|---:|---:|---:|
+| Chờ đúng `retry-after` rồi retry (`steps/b4-fallback`) | 0,9259 | 0,8025 | 2172 ms | 1,444 |
+| Không retry 429, trả lỗi ngay (`steps/b5-no-retry-429`) | 0,8519 | 0,8519 | 172 ms | 1,074 |
+
+Chờ `retry-after` cứu thêm ~7 điểm `success_rate` nhưng mọi request được cứu đều có TTFT ≥ 1 s, tức vi phạm SLO độ trễ; p95 TTFT nhảy lên 2172 ms và `good_rate` (thành công **và** trong 800 ms) còn **giảm** từ 0,8519 xuống 0,8025, vì các request chờ còn chiếm luồng và dồn vào các giây sau. Retry 429 sớm hơn `retry-after` thì vô ích (bucket chưa nạp lại) và chỉ tăng tải.
+
+Tôi chọn **không retry 429 ở gateway**: với agent CSKH tương tác, trả lỗi nhanh để client hiển thị "thử lại sau" tốt hơn bắt khách nhìn màn hình trống 2 s, và gateway không đốt thêm quota của key. Fallback cũng không cứu được vì bucket ITPM tính theo key, không theo model (6 request có `reason = breaker_open` trong `results/chaos-ratelimit.requests.jsonl`: breaker `main-large` mở vì 429 bị đếm là lỗi, sang `fallback-small` vẫn 429). Cách sửa đúng cho 429 là ngoài policy retry: xin nâng ITPM hoặc tách key theo tenant, rút gọn prompt (ít input token hơn), và đặt token bucket ở gateway theo **input token** thấp hơn quota provider để từ chối trước khi provider phải trả 429. Hạn chế đã biết: gateway khoá không chuyển `retry-after` cho client, và breaker đếm 429 là lỗi model; bản production nên tách hai việc này.
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
