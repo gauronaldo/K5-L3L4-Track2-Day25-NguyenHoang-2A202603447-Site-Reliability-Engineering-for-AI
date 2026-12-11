@@ -53,7 +53,7 @@ Khớp hoàn toàn. Kiểm thêm bằng `statistics.quantiles(t, n=100, method="
 | + `CircuitBreaker` 5 lỗi liên tiếp, mở 2 s (`steps/b3-breaker`) | 1,0 / 250 / 1,29 | 0,0 / – / **0,304** | 0,9136 / 2156 / 1,296 |
 | + `fallback_model` = `fallback-small` (`steps/b4-fallback`) | 1,0 / 235 / 1,29 | **1,0** / 234 / 1,304 | 0,9259 / 2172 / 1,444 |
 | + bỏ 429 khỏi `is_retryable` (`steps/b5-no-retry-429`) | 1,0 / 250 / 1,29 | 1,0 / 204 / 1,304 | 0,8519 / 172 / 1,074 |
-| **Bản nộp** (`results/chaos.json`) | **1,0 / 250 / 1,29** | **1,0 / 234 / 1,304** | **0,8519 / 157 / 1,074** |
+| **Bản nộp**, thêm bucket + shedding Phần C (`results/chaos.json`) | **1,0 / 266 / 1,29** | **1,0 / 203 / 1,304** | **0,8519 / 157 / 1,074** |
 
 Đọc bảng theo cơ chế:
 
@@ -128,11 +128,51 @@ Bản production cần:
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Đầu gối trước và sau, goodput theo offered: _(điền)_
+**D1.** Đầu gối trước và sau, goodput theo offered (`results/before/ramp.csv` so với `results/ramp.csv`; mỗi bậc 6 s, tải Poisson chia đều `shop`/`bank`/`batch`).
 
-**D2.** Kiểm Little's law: _(điền)_
+| offered (req/s) | starter goodput | starter p95 TTFT | starter good_rate | bản nộp goodput | bản nộp p95 TTFT | bản nộp good_rate |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 3,5 | 156 | 1,0 | 3,5 | 157 | 1,0 |
+| 8 | 6,33 | 188 | 1,0 | 6,33 | 172 | 1,0 |
+| 12 | 11,83 | 375 | 1,0 | 11,83 | 375 | 1,0 |
+| 16 | **17,5** | 688 | 1,0 | **17,33** | 531 | 0,9905 |
+| 20 | 8,5 | 1390 | 0,4397 | 16,83 | 625 | 0,8707 |
+| 24 | 9,17 | 2922 | 0,3793 | 16,5 | 687 | 0,6828 |
+| 28 | **3,17** | 4984 | 0,1073 | **17,5** | 641 | 0,5932 |
 
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+```
+goodput (req/s)      starter: #   bản nộp: =
+ 4  ####                 ====
+ 8  ######               ======
+12  ############         ============
+16  ##################   =================
+20  ########             =================
+24  #########            =================
+28  ###                  ==================
+```
+
+- **Starter**: đầu gối nằm giữa 16 và 20 req/s (`first_step_below_slo_rps` = 20, `max_goodput_rps` = 17,5). Qua đầu gối, goodput **sụp** chứ không đi ngang: 17,5 → 8,5 → 3,17 req/s, dù `success_rate` vẫn 1,0 ở mọi bậc. Provider vẫn trả lời hết, chỉ là trả muộn: hàng đợi trước 6 slot dài dần nên p95 TTFT tăng 688 → 4984 ms và mọi request đều trượt 800 ms. Đây là goodput collapse kinh điển của tải open-loop: client không chậm lại khi server chậm.
+- **Bản nộp**: đầu gối vẫn ở cùng chỗ (`first_step_below_slo_rps` = 20, `max_goodput_rps` = 17,5) vì capacity là của provider, policy không tạo thêm slot. Khác biệt là **sau đầu gối goodput đi ngang ở 16,5–17,5 req/s** thay vì sụp, và p95 TTFT không vượt 687 ms: phần tải vượt capacity bị shed bằng 503 tức thì, phần được nhận vẫn trong SLO. Ở 28 req/s goodput = 17,5 = 100% `max_goodput_rps` (ngưỡng CP4 là ≥ 80%).
+- Chọn `max_inflight` là đánh đổi quanh đầu gối: cap 12 (`steps/c2-shed/ramp.csv`) cho p95 ~500 ms khi quá tải nhưng shed ~3% ngay ở 16 req/s (good_rate 0,9714, đầu gối tụt về 16); cap 16 (`steps/c3-inflight16/ramp.csv`) giữ hàng đợi dài hơn, p95 sát 650 ms nên chốt chặn độ trễ bật/tắt liên tục, goodput ở 16 req/s còn 15,83. Cap 14 (`steps/d1-inflight14`, bản nộp) giữ bậc 16 ≥ 0,99 mà p95 khi quá tải vẫn dưới 800 ms. (Hai lần thử c2/c3 chạy khi bucket còn 8 req/s; ở bậc 16 mỗi tenant chỉ ~5,3 req/s nên bucket không tác động, so sánh ở bậc này là công bằng.)
+
+**D2.** Kiểm Little's law.
+
+Thời gian phục vụ một request khi không xếp hàng lấy từ `results/baseline.requests.jsonl` (137 request, 8 req/s, slot rảnh): `total_ms` trung bình **W = 382,6 ms** (TTFT trung bình 127,8 ms + 31 × TPOT 8,22 ms). Mỗi slot giữ suốt thời gian đó, nên:
+
+- Thông lượng tối đa lý thuyết = S / W = 6 / 0,3826 s ≈ **15,7 req/s**.
+- Đo được: `max_goodput_rps` = 17,5 (bậc 16 của starter và bậc 28 của bản nộp). Lệch ~11% vì `goodput_rps` = số request tốt đến **trong** cửa sổ 6 s chia cho 6, còn request đến cuối bậc vẫn được phục vụ trong vài trăm ms sau đó (hàng đợi ngắn được xả sau cửa sổ). Ngoài ra bậc "16" thực ra có 105 request/6 s = 17,5 req/s do Poisson. Tính lại: 6 s × 15,7 = 94 request + phần xả của ~8 request đang chờ ≈ 102–105, khớp 104 request 200 ở bậc 16 trong `results/ramp.csv`.
+- Kiểm `L = λ·W` trên `fairness` (có log từng request): bản nộp phục vụ 140 request trong 10 s, λ ≈ 14 req/s, W trung bình = 0,449 s ⇒ **L ≈ 6,3**: gần đúng 6 slot đều bận và hầu như không có hàng đợi, đúng như thiết kế `max_inflight`. Starter phục vụ 313 request với W trung bình 5,9 s; vì thông lượng bị chặn ở ~15,7 req/s nên L ≈ 15,7 × 5,9 ≈ 93 request trong hệ thống, tức ~87 request xếp hàng. Thời gian chờ dự đoán 87 / 15,7 ≈ 5,5 s khớp TTFT trung bình đo được 5,64 s (`results/before/fairness.requests.jsonl`).
+- Hệ quả cho cấu hình: để TTFT ≤ 800 ms thì thời gian chờ ≤ ~0,65 s ⇒ hàng đợi ≤ 0,65 × 15,7 ≈ 10 request; tôi lấy 8 chờ + 6 đang decode = `max_inflight` 14 để chừa phần đuôi cho p95.
+
+**D3.** Số replica cho 60 req/s.
+
+Giả định: request giống lab (72 input token, 32 output token, W ≈ 0,38 s), tải Poisson, một "replica provider" = một pool `main-large` 6 slot như mock, policy giống bản nộp.
+
+1. **Điểm vận hành mỗi replica provider**: không chạy sát 15,7 req/s vì ở đó p95 đã 531–688 ms và chỉ cần dao động là trượt. Ở 12 req/s (`results/ramp.csv`) p95 = 375 ms, good_rate 1,0, tương đương độ sử dụng ρ ≈ 12 / 15,7 ≈ 0,77. Lấy **12 req/s/replica**.
+2. 60 / 12 = **5 replica provider**, cộng 1 dự phòng (N+1: một replica chết hoặc đang deploy thì 5 còn lại vẫn ở ρ = 0,77) ⇒ **6 replica `main-large`** (36 slot). Kiểm: với 5 replica còn sống, λ mỗi replica = 12 req/s; với 6 replica, 10 req/s (p95 ~375 ms hoặc thấp hơn).
+3. **Fallback**: `fallback-small` 12 slot, W ≈ 0,05 + 31 × 0,004 ≈ 0,17 s ⇒ ~69 req/s/replica theo Little. Hai replica fallback (N+1) đủ gánh toàn bộ 60 req/s khi `main-large` sập như kịch bản `outage`.
+4. **Gateway**: gateway chỉ làm I/O, nên số replica do khả dụng quyết định chứ không do CPU. Tổng request đồng thời L = 60 × 0,45 ≈ 27; giữ **3 replica gateway** (mỗi replica đủ 30 req/s, chết 1 vẫn còn 2 × 30 = 60). Khi đó `max_inflight` mỗi gateway phải tính lại theo pool chung: 6 replica × 14 / 3 gateway ≈ 28, và token bucket phải chuyển sang Redis (C3).
+5. **Quota provider**: ITPM 60 000 token/phút/key = 1 000 token/s ÷ 72 ≈ 13,9 req/s mỗi key. 60 req/s dồn vào ít key sẽ bị 429 như kịch bản `ratelimit`, nên cần nâng quota hoặc chia key theo tenant (≥ 5 key cho 60 req/s).
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
