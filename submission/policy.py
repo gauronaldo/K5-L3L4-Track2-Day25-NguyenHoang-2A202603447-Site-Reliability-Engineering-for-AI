@@ -22,9 +22,14 @@ CONFIG = {
     "fallback_model": "fallback-small",  # 12 slots, faster; used when main fails or its breaker is open
     "max_attempts": 3,               # per model: P(3 x 503 at 20%) = 0.8%, extra load ~1.24x
     "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    # main-large: 6 slots x ~0.375 s per request => ~16 req/s. 6 decoding + 8
+    # queued wait ~1.3 service times (~0.5 s), so TTFT p95 stays < 800 ms (C, D).
+    "max_inflight": 14,
+    # Per-tenant quota: above a normal tenant's peak (shop baseline ~8-9 req/s
+    # Poisson) but well below a noisy one; ~60% of capacity. Burst 15 = 1.5 s of
+    # quota to absorb Poisson clumps. Aggregate overload is left to shedding.
+    "tenant_rate_per_s": 10.0,
+    "tenant_burst": 15,
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -33,6 +38,11 @@ CONFIG = {
 # jittered retries must fit in roughly 600 ms: base 50 ms, cap 250 ms.
 BACKOFF_BASE_S = 0.05
 BACKOFF_CAP_S = 0.25
+
+# Latency-based shedding (C2): when recent p95 TTFT passes this, tighten the
+# in-flight cap to SHED_INFLIGHT_WHEN_SLOW until the queue drains.
+SHED_P95_MS = 650.0
+SHED_INFLIGHT_WHEN_SLOW = 8
 
 
 # --------------------------------------------------------------------------
@@ -128,17 +138,27 @@ class CircuitBreaker:
 # C1 · Per-tenant token bucket
 # --------------------------------------------------------------------------
 class TokenBucket:
-    """Requests-per-second limit for one tenant. The starter allows everything.
-    TODO: refill `rate_per_s` tokens per second up to `burst`; take one per
-    request; must be thread-safe (the gateway is multi-threaded)."""
+    """Requests-per-second limit for one tenant: refill `rate_per_s` tokens per
+    second up to `burst`, take one per request. Refill is computed lazily from
+    the elapsed time, and read-refill-take happens under one lock so two
+    gateway threads can never spend the same token."""
 
     def __init__(self, rate_per_s: float, burst: int):
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.lock = threading.Lock()
+        self.tokens = float(burst)   # start full: a new tenant may burst once
+        self.ts = now()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            t = now()
+            self.tokens = min(float(self.burst), self.tokens + (t - self.ts) * self.rate_per_s)
+            self.ts = t
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            return False
 
 
 # --------------------------------------------------------------------------
@@ -149,7 +169,18 @@ def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     (fast failure) instead of queueing a request that will miss the SLO anyway.
     `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
     p95 TTFT of the last ~50 completed requests (None until enough data).
-    TODO: shed on CONFIG["max_inflight"] and/or on latency."""
+
+    Two signals:
+      1. Hard cap on in-flight requests (Little's law, see CONFIG comment).
+      2. Latency guard: once recent p95 TTFT is close to the SLO, admit only
+         while the queue is short. It is gated on inflight on purpose: if we
+         shed on latency alone, nothing completes, `recent_p95_ttft_ms` never
+         refreshes and the gateway would reject everything forever.
+    """
+    if inflight >= CONFIG["max_inflight"]:
+        return True
+    if recent_p95_ttft_ms is not None and recent_p95_ttft_ms > SHED_P95_MS:
+        return inflight >= SHED_INFLIGHT_WHEN_SLOW
     return False
 
 

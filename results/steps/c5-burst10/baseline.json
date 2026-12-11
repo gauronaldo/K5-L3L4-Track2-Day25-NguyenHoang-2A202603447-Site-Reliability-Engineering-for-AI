@@ -1,0 +1,34 @@
+{
+  "requests": 137,
+  "success_rate": 0.9927,
+  "good_rate": 0.9927,
+  "ttft_ms": {
+    "p50": 125.0,
+    "p95": 157.0,
+    "p99": 250.0
+  },
+  "tpot_ms": {
+    "p50": 8.06,
+    "p95": 8.58
+  },
+  "status_codes": {
+    "200": 136,
+    "429": 1
+  },
+  "fallback_share": 0.0,
+  "mean_attempts": 0.993,
+  "slo": {
+    "ttft_p95_ms": 800.0,
+    "availability": 0.99
+  },
+  "meets_slo": true,
+  "semconv": "open-telemetry/semantic-conventions-genai v0.1.0",
+  "meta": {
+    "scenario": "baseline",
+    "seed": 25,
+    "policy_sha256": "379f2254b2775fcf2f59ce36a5520d31c3ded3db7fcf983b3336ec8e892ddc00",
+    "python": "3.11.9",
+    "machine": "AMD64",
+    "finished_at": "2026-12-11T19:06:55+0700"
+  }
+}

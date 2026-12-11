@@ -86,11 +86,45 @@ Tôi chọn **không retry 429 ở gateway**: với agent CSKH tương tác, tr�
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
+**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`.
 
-**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: _(điền)_
+Capacity: `main-large` có 6 decode slot; mỗi request giữ slot trong TTFT gốc ~0,12 s + 31 token × 8 ms ≈ 0,37 s (baseline đo `total_ms` p50 = 375 ms trong `results/baseline.requests.jsonl`). Theo Little, thông lượng tối đa ≈ 6 / 0,375 ≈ **16 req/s**, khớp `capacity is ~15 req/s` của lab.
 
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+Tôi chọn bucket không phải để chia đều capacity mà để **không tenant nào một mình chiếm được capacity**, đồng thời không bao giờ chặn tải bình thường của tenant hợp lệ. Phần quá tải tổng (nhiều tenant cùng hợp lệ) để cho shedding (C2) xử lý. Quá trình chọn có số đo:
+
+| Cấu hình | `baseline` success | `fairness` shop good | Ghi chú |
+|---|---:|---:|---|
+| 8 req/s, burst 8, chưa shedding (`steps/c1-bucket`) | **0,8759** (17 × 429 `tenant_rate_limit`) | 1,0 | quota thấp hơn đỉnh Poisson của shop: tự gây lỗi cho tenant hợp lệ, trượt SLO |
+| 10 req/s, burst 20, có shedding (`steps/c4-bucket10`) | 1,0 | 0,9722 | request shop bị shed là request thứ 16 trong log, lúc noisy vừa xả burst |
+| 10 req/s, burst 10 (`steps/c5-burst10`) | 0,9927 (1 × 429) | 1,0 | burst quá nhỏ, baseline lại mất 1 request |
+| **10 req/s, burst 15** (`steps/c6-burst15`, bản nộp) | **1,0** | 0,9722; bản nộp `results/fairness.json` = **0,9444** | dao động 1 request giữa các lần chạy (36 request shop) |
+
+- `tenant_rate_per_s = 10`: cao hơn tải bình thường của shop (baseline 8 req/s Poisson, thực tế 137 request/15 s ≈ 9,1 req/s) để không 429 oan, nhưng chỉ bằng ~60% capacity, nên `noisy` 30 req/s không thể lấy hết slot: noisy bị chặn 191 lần `tenant_rate_limit`.
+- `tenant_burst = 15` ≈ 1,5 s quota: đủ hấp thụ cụm Poisson của tenant bình thường, nhưng giới hạn cú xả ban đầu của tenant ồn (15 request ≈ 1 lần đầy `max_inflight` = 14). Request `shop` bị shed trong lab đều rơi vào vài giây đầu, khi `noisy` đang tiêu burst.
+
+**C2.** 503 sớm so với xếp hàng (`results/before/fairness.json` so với `results/fairness.json`).
+
+| | shop good_rate | shop p95 TTFT | noisy good_rate | request tốt (≤ 800 ms) / 341 | request 200 nhưng trễ > 800 ms |
+|---|---:|---:|---:|---:|---:|
+| starter | 0,0833 | 9797 ms | 0,0656 | 23 | 290 |
+| bản nộp | **0,9444** | **578 ms** | 0,3475 | **140** | **0** |
+
+Với starter, provider vẫn bận suốt (313 request trả 200) nhưng 290 trong số đó trả về sau 800 ms, nhiều cái sau 9 s. Đó là công vô ích: slot decode bị chiếm để phục vụ câu trả lời mà khách đã bỏ đi, trong khi request của `shop` phải xếp sau hàng đợi của `noisy`. Xếp hàng không tạo thêm capacity, chỉ cộng thời gian chờ vào **mọi** request (Little: L tăng, λ ra không đổi ⇒ W tăng).
+
+Từ chối sớm làm ngược lại: 201 request bị từ chối (191 × 429 ở bucket, 10 × 503 shed) với `total_ms` = 0 (đo được trong `results/fairness.requests.jsonl`), nên client biết ngay để retry sau hoặc hạ cấp, còn slot chỉ phục vụ request còn kịp SLO. Kết quả là số câu trả lời tốt tăng từ 23 lên 140 (×6) với **cùng capacity**, `shop` từ 0,0833 lên 0,9444, và ngay cả `noisy` cũng tốt hơn (0,0656 → 0,3475) vì phần được nhận thì được phục vụ đúng hạn. Shedding cũng là thứ giữ goodput qua đầu gối ở Phần D: chỉ có bucket (`steps/c1-bucket/ramp.csv`) thì goodput ở 28 req/s vẫn sụp còn 3,0 req/s vì ba tenant hợp lệ cộng lại vượt capacity.
+
+`should_shed` dùng hai tín hiệu: `inflight ≥ max_inflight` (14 = 6 slot đang decode + 8 chờ ≈ 0,5 s hàng đợi), và khi p95 TTFT gần đây > 650 ms thì siết còn 8 in-flight. Tín hiệu độ trễ phải đi kèm `inflight`: nếu shed chỉ theo độ trễ thì không request nào hoàn thành, `recent_p95_ttft_ms` không bao giờ được làm mới và gateway sẽ từ chối mãi mãi.
+
+**C3.** Token bucket khi có nhiều replica và bản production.
+
+Bucket hiện nằm trong bộ nhớ từng process. Với 3 replica sau load balancer, mỗi replica có bucket riêng nên quota thực của một tenant là **3 × 10 = 30 req/s, burst 45**: đúng bằng tốc độ `noisy` trong lab, tức là giới hạn mất tác dụng. Ngược lại, nếu chia quota cho 3 (3,3 req/s mỗi replica) thì tenant hợp lệ có thể bị 429 oan khi LB phân phối lệch hoặc khi một replica chết và tải dồn về hai replica còn lại. Thêm/bớt replica khi autoscale cũng làm quota thay đổi ngầm.
+
+Bản production cần:
+
+1. **Trạng thái bucket dùng chung** (Redis) và thao tác đọc–nạp–trừ **nguyên tử** bằng một script Lua (`EVALSHA`), lưu `tokens` và `ts` trong một hash theo `tenant`, có TTL. Nếu đọc rồi ghi bằng hai lệnh riêng, hai replica cùng đọc 1 token và cùng tiêu nó (race y như khi bỏ `lock` trong `TokenBucket.allow`). Dùng giờ của Redis (`TIME`) thay cho giờ từng máy để tránh lệch đồng hồ.
+2. **Giới hạn theo token chứ không chỉ theo request**: provider tính quota bằng input/output token mỗi phút (ITPM/OTPM), nên một request 8 000 token và một request 72 token không thể tính như nhau. Gateway nên trừ trước số input token ước lượng (đếm từ prompt) và `max_tokens`, rồi hoàn lại phần output không dùng khi stream kết thúc. Đặt quota gateway thấp hơn quota provider để từ chối trước khi provider trả 429 (liên quan B3).
+3. **Chính sách khi Redis lỗi**: fail-open có giới hạn (fallback về bucket cục bộ với quota/số replica) thay vì chặn toàn bộ, kèm metric và cảnh báo.
+4. Quota theo hợp đồng từng tenant (tier), trả `retry-after` và header `x-ratelimit-remaining` cho client, và tách hàng ưu tiên (tenant tương tác như `shop` trước `batch`).
 
 ## Phần D: Capacity, đầu gối, Little's law
 
